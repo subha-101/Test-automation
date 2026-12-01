@@ -86,9 +86,9 @@ def ctx_map(ir: FunctionIR) -> dict:
 
     def assigned(stmts, acc) -> None:
         def ex(e) -> None:
-            if e.kind == "assign" and e.children[0].kind == "var_ref":
+            if e.kind == "assign" and e.children[0].kind in ("var_ref", "pointer_field"):
                 acc.add(e.children[0].name)
-            if e.kind == "incdec" and e.children[0].kind == "var_ref":
+            if e.kind == "incdec" and e.children[0].kind in ("var_ref", "pointer_field"):
                 acc.add(e.children[0].name)
             for c in e.children:
                 ex(c)
@@ -329,6 +329,8 @@ class ScenarioGenerator:
 
     def _materialise(self, idx: int, goal: tuple, path: Path, model: z3.ModelRef, ach: set) -> Scenario:
         inputs = {n: model_value(model, path.inputs[n]) for n in self.ir.variables if n in path.inputs}
+        inputs = {n: value for n, value in inputs.items()
+                  if "->" not in n or inputs[n.split("->", 1)[0]]}
         events = []
         for e in path.events:
             info = self.ir.calls[e.name]

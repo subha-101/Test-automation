@@ -199,6 +199,12 @@ class CParser:
             ti.fields = [(f.spelling, self.conv_type(f.type)) for f in canon.get_fields()]
         elif k == TK.POINTER:
             ti.kind = "pointer"
+            pointee = t.get_pointee()
+            record = pointee.get_canonical()
+            if (record.kind == TK.RECORD and record.get_declaration().kind == CK.STRUCT_DECL
+                    and record.get_declaration().is_definition() and not pointee.is_const_qualified()
+                    and "(unnamed" not in pointee.spelling and "(anonymous" not in pointee.spelling):
+                ti.pointee_spelling = pointee.spelling
         elif k == TK.VOID:
             ti.kind = "void"
         elif k in (TK.INVALID, TK.DEPENDENT, TK.UNEXPOSED):
@@ -437,6 +443,14 @@ class CParser:
             if len(kids) != 1:
                 return self._unsup_expr(c, "member access without base")
             base = self.conv_expr(kids[0], True)
+            if (base.kind == "var_ref" and base.type.kind == "pointer" and base.type.pointee_spelling
+                    and self.ir.variables[base.name].scope == "param" and c.spelling
+                    and c.referenced is not None and not c.referenced.is_bitfield()
+                    and self._tinfo(c).is_numeric):
+                name = f"{base.name}->{c.spelling}"
+                owner = self.ir.variables[base.name]
+                self.ir.variables.setdefault(name, VarInfo(name, self._tinfo(c), owner.scope, decl_loc=owner.decl_loc))
+                return self._mk("pointer_field", c, name=name, children=[base])
             if (base.kind == "var_ref" and base.type.kind == "struct" and c.spelling
                     and kids[0].type.get_canonical().get_declaration().kind == CK.STRUCT_DECL
                     and c.referenced is not None and not c.referenced.is_bitfield()):
@@ -543,7 +557,7 @@ class CParser:
     # ---------------------------------------------------------------- conditions
     def _fill_atoms(self, cond: Condition) -> None:
         def vars_of(e: Expr, acc: list) -> list:
-            if e.kind == "var_ref" and e.name not in acc:
+            if e.kind in ("var_ref", "pointer_field") and e.name not in acc:
                 acc.append(e.name)
             for ch in e.children:
                 vars_of(ch, acc)

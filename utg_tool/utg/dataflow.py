@@ -28,7 +28,7 @@ class _State:
 def _vars_in(e: Expr, acc: list) -> list:
     if e is None:
         return acc
-    if e.kind == "var_ref" and e.name not in acc:
+    if e.kind in ("var_ref", "pointer_field") and e.name not in acc:
         acc.append(e.name)
     if e.kind == "call":
         tok = f"{e.name}()"
@@ -70,6 +70,10 @@ def analyze(ir: FunctionIR) -> FunctionIR:
         if e.kind == "var_ref":
             read(e.name, st)
             return
+        if e.kind == "pointer_field":
+            read(e.name, st)
+            effects(e.children[0], st, s, ctrl)
+            return
         if e.kind == "assign":
             lhs, rhs = e.children
             effects(rhs, st, s, ctrl)
@@ -77,7 +81,9 @@ def analyze(ir: FunctionIR) -> FunctionIR:
             if e.op != "=":
                 effects(lhs, st, s, ctrl)
                 srcs = _vars_in(lhs, []) + [x for x in srcs if x not in _vars_in(lhs, [])]
-            if lhs.kind == "var_ref":
+            if lhs.kind in ("var_ref", "pointer_field"):
+                if lhs.kind == "pointer_field" and e.op == "=":
+                    effects(lhs.children[0], st, s, ctrl)
                 ir.var_dependencies.append(VarDependency(lhs.name, srcs, "data", s.text, s.loc))
                 if ctrl:
                     ir.var_dependencies.append(VarDependency(lhs.name, list(ctrl), "control", s.text, s.loc))
@@ -86,7 +92,7 @@ def analyze(ir: FunctionIR) -> FunctionIR:
         if e.kind == "incdec":
             tgt = e.children[0]
             effects(tgt, st, s, ctrl)
-            if tgt.kind == "var_ref":
+            if tgt.kind in ("var_ref", "pointer_field"):
                 ir.var_dependencies.append(VarDependency(tgt.name, [tgt.name], "data", s.text, s.loc))
                 if ctrl:
                     ir.var_dependencies.append(VarDependency(tgt.name, list(ctrl), "control", s.text, s.loc))
@@ -122,7 +128,7 @@ def analyze(ir: FunctionIR) -> FunctionIR:
     final = walk(ir.body, _State(), [])
     for name, v in ir.variables.items():
         v.conditionally_written = v.written and name not in final.definite
-        if v.scope == "param":
+        if v.scope == "param" and "->" not in name:
             v.role = "input"
         elif v.scope == "local":
             v.role = "internal"

@@ -157,6 +157,100 @@ def test_straight_line_struct_write_and_mock_address(tmp_path):
     assert not g.report.blocked
 
 
+def test_struct_pointer_null_and_field_effects(tmp_path):
+    cfg, a = _analyse_source(tmp_path, """
+        typedef struct { int value; int previous; } State;
+        #define NULL ((void *)0)
+        int subject(State *p, int value) {
+            if (p == NULL) return -1;
+            p->previous = p->value;
+            p->value = value;
+            return 0;
+        }
+    """)
+    g = generate(cfg, a)
+    assert not g.result.blocked and not g.report.blocked
+    assert len(g.result.scenarios) == 2
+    null = next(sc for sc in g.result.scenarios if sc.inputs["p"] == 0)
+    nonnull = next(sc for sc in g.result.scenarios if sc.inputs["p"] == 1)
+    assert null.expected_ret == -1 and not null.expected_vars
+    assert nonnull.expected_vars["p->previous"] == nonnull.inputs["p->value"]
+    assert nonnull.expected_vars["p->value"] == nonnull.inputs["value"]
+    assert "State p_object = {};" in g.code
+    assert "State * p = &p_object;" in g.code
+    assert "State * p = nullptr;" in g.code
+    assert "p->value" in g.code and "p->previous" in g.code
+    assert a.ir.variables["p->value"].read_before_write
+    assert a.ir.variables["p->previous"].written
+    assert a.ir.variables["p->previous"].role == "output"
+
+
+def test_struct_pointer_aliases_are_rejected(tmp_path):
+    cfg, a = _analyse_source(tmp_path, """
+        typedef struct { int value; } State;
+        int subject(State *a, State *b) {
+            if (!a || !b) return 0;
+            a->value = 1;
+            return b->value;
+        }
+    """)
+    g = generate(cfg, a)
+    assert g.result.blocked
+
+
+def test_struct_pointer_short_circuit_and_null_dereference(tmp_path):
+    cfg, a = _analyse_source(tmp_path, """
+        typedef struct { int value; } State;
+        int subject(State *p) {
+            if (p && p->value == 1) return 7;
+            if (!p) return 0;
+            p->value = 2;
+            return p->value;
+        }
+    """)
+    g = generate(cfg, a)
+    assert not g.result.blocked and not g.report.blocked
+    null = next(sc for sc in g.result.scenarios if sc.inputs["p"] == 0)
+    assert null.expected_ret == 0 and not null.expected_vars
+    assert "p->value" not in null.inputs
+    assert any(sc.expected_ret == 7 for sc in g.result.scenarios)
+    assert any(sc.expected_vars.get("p->value") == 2 for sc in g.result.scenarios)
+
+    cfg, a = _analyse_source(tmp_path, """
+        typedef struct { int value; } State;
+        int subject(State *p) {
+            if (!p) { p->value = 1; return 0; }
+            return 1;
+        }
+    """)
+    g = generate(cfg, a)
+    assert not g.result.blocked
+    assert all(sc.inputs["p"] == 1 and sc.expected_ret == 1 for sc in g.result.scenarios)
+
+
+@pytest.mark.parametrize("body", [
+    "return (p + 1) != 0;",
+    "return p->value + global;",
+    "return observe(p);",
+])
+def test_unsupported_struct_pointer_operations_are_blocked(tmp_path, body):
+    cfg, a = _analyse_source(tmp_path, f"""
+        typedef struct {{ int value; }} State;
+        int global;
+        int observe(State *);
+        int subject(State *p) {{ {body} }}
+    """)
+    assert generate(cfg, a).result.blocked
+
+
+def test_comparing_file_scope_address_is_rejected(tmp_path):
+    cfg, a = _analyse_source(tmp_path, """
+        int global;
+        int subject(void) { return &global != (void *)0; }
+    """)
+    assert generate(cfg, a).result.blocked
+
+
 def test_default_mock_expectations_omit_pointer_and_scalar_parameters(tmp_path):
     cfg, a = _analyse_source(tmp_path, """
         static int value;
@@ -170,6 +264,50 @@ def test_default_mock_expectations_omit_pointer_and_scalar_parameters(tmp_path):
     assert 'mock().expectOneCall("read").andReturnValue(0.0f);' in g.code
     assert "Parameter(" not in g.code
     assert "mock().strictOrder();" in g.code
+
+
+def test_scenario_doxygen_comment_groups_pre_post_and_lists_each_mock_call(tmp_path):
+    cfg, a = _analyse_source(tmp_path, """
+        int read_first(void);
+        int read_second(void);
+        int subject(void) {
+            read_first();
+            read_second();
+            return 0;
+        }
+    """)
+    g = generate(cfg, a)
+
+    assert r" * \brief Validate subject() - Testing for Function subject." in g.code
+    pre_tag = r" * \pre" + "\n"
+    post_tag = r" * \post" + "\n"
+    assert g.code.count(pre_tag) == len(g.result.scenarios)
+    assert g.code.count(post_tag) == len(g.result.scenarios)
+    assert pre_tag + " * - Inputs: none.\n * - Mock calls (strict order):" in g.code
+    assert " *   - read_first() -> 0\n *   - read_second() -> 0" in g.code
+    assert post_tag + " * - Return value: 0." in g.code
+
+
+def test_scenario_doxygen_brief_is_generic_for_decision_targets(tmp_path):
+    cfg, a = _analyse_source(tmp_path, """
+        int subject(int gate) {
+            if (gate != 0) return 1;
+            return 0;
+        }
+    """)
+    g = generate(cfg, a)
+
+    assert r" * \brief Validate subject() - Testing for Function subject." in g.code
+    assert r" * \brief Target:" not in g.code
+
+
+def test_generated_test_bodies_omit_explanatory_comments(generated):
+    bodies = generated.code.split("\nTEST(")[1:]
+    assert bodies
+    for block in bodies:
+        body = block.split("\n}", 1)[0]
+        assert "/*" not in body
+        assert "mock().checkExpectations();" in body
 
 
 def test_short_circuit_mock_and_local_static_share_no_state(tmp_path):

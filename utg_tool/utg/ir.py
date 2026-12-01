@@ -31,6 +31,7 @@ class TypeInfo:
     is_const: bool = False
     enumerators: dict = field(default_factory=dict)      # name -> value   (kind == enum)
     fields: list = field(default_factory=list)           # [(name, TypeInfo)] (kind == struct)
+    pointee_spelling: str = ""                           # supported struct-pointer parameter
 
     @property
     def is_numeric(self) -> bool:

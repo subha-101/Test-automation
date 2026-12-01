@@ -1421,6 +1421,7 @@ def generate_test_file(
     lines.append("")
     lines.append('extern "C" {')
     lines.append(f'  #include "mock_{module}.h"')
+    lines.append(f'  #include "{module}.h"')
     lines.append('}')
     lines.append("")
 

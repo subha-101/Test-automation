@@ -43,10 +43,19 @@ if page == PAGES[0]:
     hs = st.file_uploader("Header files (in include order)", type=["h"], accept_multiple_files=True)
     prelude = st.file_uploader("Optional prelude header (declarations the source relies on but does not declare)", type=["h"])
     ref = st.file_uploader("Optional existing CppUTest file (formatting reference - shown only, Phase 1)", type=["cpp", "cc", "c"])
-    incs = st.text_input("Include directories (comma separated)")
-    defs = st.text_input("Definitions (comma separated, e.g. UNIT_TESTING)")
+    incs = st.text_input(
+        "Include directories (comma separated)",
+        r"C:\Users\A0095101\Desktop\safetyut-kwpc06\workspace\partitions\safety1\src\app\namur,"
+        r"C:\Users\A0095101\Desktop\safetyut-kwpc06\workspace\partitions\safety1\src\bsw\pal,"
+        r"C:\Users\A0095101\Desktop\safetyut-kwpc06\workspace\partitions\safety1\test\app\namur,"
+        r"C:\Users\A0095101\Desktop\safetyut-kwpc06\workspace\partitions\safety1\tools\cpputest\include,"
+        r"C:\msys64\clang64\lib\clang\21\include,"
+        r"C:\msys64\clang64\include",
+    )
+    defs = st.text_input("Definitions (comma separated, e.g. UNIT_TESTING)",
+                         "UNIT_TESTING,WH_EE_TC3,KWPC06,D2_SAMPLE")
     flags = st.text_input("Extra compiler flags")
-    target = st.text_input("Clang --target (empty = host ABI)", "armv7m-none-eabi")
+    target = st.text_input("Clang --target (empty = host ABI)", "x86_64-w64-windows-gnu")
     verify_params = st.checkbox("Verify mock parameters", help="Off: expect calls and return values without checking arguments.")
     if st.button("Create project from uploads") and c:
         d = tempfile.mkdtemp(prefix="utg_")

@@ -17,6 +17,26 @@ def test_generated_tests_compile_and_pass_on_real_source(cfg, analysis, generate
     assert rep.measured["branches_taken"] == rep.measured["branches_total"]
 
 
+def test_struct_pointer_scenarios_compile_and_execute(tmp_path):
+    source = tmp_path / "source.c"
+    source.write_text("""
+        typedef struct { int value; int previous; } State;
+        int subject(State *p, int value) {
+            if (p == 0) return -1;
+            p->previous = p->value;
+            p->value = value;
+            return 0;
+        }
+    """)
+    cfg = ProjectConfig(source_file=str(source))
+    analysis = analyse_function(cfg, "subject")
+    generated = generate(cfg, analysis)
+    assert not generated.result.blocked and not generated.report.blocked
+    rep = compile_and_run(analysis.ir, cfg, generated.code, str(tmp_path / "build"), measure_coverage=False)
+    assert rep.compiled, rep.compile_log
+    assert rep.executed and rep.tests_run == 2 and rep.tests_failed == 0, rep.run_log
+
+
 MUTANTS = [
     ("C1 boundary", "if ( f32_LSOut11Short <= f32_CuLSOut11 )", "if ( f32_LSOut11Short < f32_CuLSOut11 )"),
     ("C3 boundary", "if ( f32_LSOut11CurrH <= f32_CuLSOut11 )", "if ( f32_LSOut11CurrH < f32_CuLSOut11 )"),

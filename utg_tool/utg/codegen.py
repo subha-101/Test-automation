@@ -40,30 +40,51 @@ def classify_access(ir: FunctionIR, cfg: ProjectConfig) -> list:
     return issues
 
 
-def _wrap(prefix: str, text: str, width: int = 112) -> list:
-    return textwrap.wrap(text.replace("*/", "* /"), width=width - len(prefix), subsequent_indent="  ") or [""]
+def _wrap_bullet(text: str, indent: str = "", width: int = 112) -> list:
+    bullet = f"{indent}- "
+    wrapped = textwrap.wrap(text.replace("*/", "* /"), width=width - 3,
+                            initial_indent=bullet, subsequent_indent=" " * len(bullet))
+    return wrapped or [bullet.rstrip()]
 
 
 def build_scenario_ctx(ir: FunctionIR, cfg: ProjectConfig, sc: Scenario) -> dict:
     var = ir.variables
     inputs_txt, init_lines = [], []
+    arg_names = []
+    used_names = set(var) | {"ret"}
+    for pname, pti in ir.args:
+        if pti.kind == "pointer":
+            if not pti.pointee_spelling or sum(t.kind == "pointer" for _, t in ir.args) != 1:
+                raise ValueError(f"unsupported pointer parameter '{pname}'")
+            if sc.inputs.get(pname, 0):
+                obj = f"{pname}_object"
+                while obj in used_names:
+                    obj += "_"
+                used_names.add(obj)
+                init_lines.append(f"{pti.pointee_spelling} {obj} = {{}};")
+                lit = f"&{obj}"
+            else:
+                lit = "nullptr"
+        else:
+            lit = c_value(sc.inputs.get(pname, 0), pti, cfg)
+        init_lines.append(f"{pti.spelling} {pname} = {lit};")
+        arg_names.append(pname)
+        inputs_txt.append(f"{pname} = {lit}")
     for name, value in sc.inputs.items():
         v = var[name]
         lit = c_value(value, v.type, cfg)
         if v.scope == "param":
+            if "->" in name:
+                root = name.split("->", 1)[0]
+                if sc.inputs.get(root, 0):
+                    init_lines.append(f"{name} = {lit};")
+                    inputs_txt.append(f"{name} = {lit}")
             continue
         acc = access_expr(v, cfg)
         if acc is None:
             raise ValueError(f"variable '{name}' is inaccessible from the test file")
         init_lines.append(f"{acc} = {lit};")
         inputs_txt.append(f"{name} = {lit}")
-    arg_names = []
-    for pname, pti in ir.args:
-        lit = c_value(sc.inputs.get(pname, 0), pti, cfg)
-        init_lines.insert(0, f"{pti.spelling} {pname} = {lit};")
-        arg_names.append(pname)
-        inputs_txt.append(f"{pname} = {lit}")
-
     decls, mock_lines = mock_plan(ir, cfg, sc.events)
     mock_flat = list(decls) + ([""] if decls and mock_lines else [])
     for ln in mock_lines:
@@ -84,7 +105,7 @@ def build_scenario_ctx(ir: FunctionIR, cfg: ProjectConfig, sc: Scenario) -> dict
     for name, value in sc.expected_vars.items():
         v = var[name]
         lit = c_value(value, v.type, cfg)
-        acc = access_expr(v, cfg)
+        acc = name if v.scope == "param" and "->" in name else access_expr(v, cfg)
         if acc is None:
             raise ValueError(f"output '{name}' is inaccessible from the test file")
         var_checks.append(f"DOUBLES_EQUAL({lit}, {acc}, {cfg.float_tolerance});" if v.type.kind == "float"
@@ -94,21 +115,35 @@ def build_scenario_ctx(ir: FunctionIR, cfg: ProjectConfig, sc: Scenario) -> dict
     mock_txt = []
     for ev in sc.events:
         info = ir.calls[ev.name]
-        bits = [f"{p} = {c_value(val, info.params[i][1] if i < len(info.params) else None, cfg)}"
-                for i, (p, _t, val) in enumerate(ev.args)]
+        args_txt = [f"{p} = {c_value(val, info.params[i][1] if i < len(info.params) else None, cfg)}"
+                    for i, (p, _t, val) in enumerate(ev.args)]
+        returns_txt = []
         if ev.members:
-            bits += [f"returns .{m} = {c_value(x, next((ft for fn, ft in info.return_type.fields if fn == m), None), cfg)}"
-                     for m, x in ev.members.items()]
+            returns_txt = [f".{m} = {c_value(x, next((ft for fn, ft in info.return_type.fields if fn == m), None), cfg)}"
+                           for m, x in ev.members.items()]
         elif ev.ret_value is not None:
-            bits.append(f"returns {c_value(ev.ret_value, info.return_type, cfg)}")
-        mock_txt.append(f"{ev.name}({', '.join(bits)})")
+            returns_txt.append(c_value(ev.ret_value, info.return_type, cfg))
+        entry = f"{ev.name}({', '.join(args_txt)})"
+        if returns_txt:
+            entry += f" -> {', '.join(returns_txt)}"
+        mock_txt.append(entry)
 
-    pre = _wrap(" * \\pre ", "Inputs: " + ("; ".join(inputs_txt) if inputs_txt else "none") + ".")
+    pre = _wrap_bullet("Inputs: " + ("; ".join(inputs_txt) if inputs_txt else "none") + ".")
     if mock_txt:
-        pre += _wrap(" * \\pre ", "Mocks (in call order): " + "; ".join(mock_txt) + ".")
-    post = _wrap(" * \\post ", f"Return value {c_value(sc.expected_ret, rt, cfg) if rt.kind != 'void' else '(void)'}"
-                 + ("; " + "; ".join(post_txt) if post_txt else "") + ".")
-    brief = textwrap.wrap(sc.description.replace("*/", "* /"), width=100)
+        pre += _wrap_bullet("Mock calls (strict order):")
+        for mock in mock_txt:
+            pre += _wrap_bullet(mock, indent="  ")
+    post = _wrap_bullet(
+        f"Return value: {c_value(sc.expected_ret, rt, cfg) if rt.kind != 'void' else '(void)'}."
+    )
+    if post_txt:
+        post += _wrap_bullet("Expected state:")
+        for expected in post_txt:
+            post += _wrap_bullet(expected, indent="  ")
+    brief = textwrap.wrap(
+        f"Validate {ir.name}() - Testing for Function {ir.name}.",
+        width=100,
+    )
     return {
         "name": sc.name, "brief": ("\n * ".join(brief)), "pre": pre, "post": post, "init_lines": init_lines,
         "mock_lines": mock_flat, "call_line": call_line, "ret_checks": ret_checks, "var_checks": var_checks,

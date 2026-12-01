@@ -58,14 +58,14 @@ INT_TI = TypeInfo(spelling="int", canonical="int", kind="int", bits=INT_BITS, si
 
 
 def truth(v: Val):
-    if v.ti.kind == "pointer":
-        raise Unsupported("pointer used as a condition")
     if v.b is not None:
         return v.b
+    if v.ti.kind == "pointer" and v.z is None:
+        raise Unsupported("pointer address used as a condition")
     if v.ti.kind == "float":
         ctx = v.z.ctx
         return z3.Not(z3.fpEQ(v.z, z3.FPVal(0.0, fp_sort(v.ti, ctx), ctx=ctx), ctx=ctx))
-    return v.z != bv_const(0, v.ti.bits, v.z.ctx)
+    return v.z != bv_const(0, v.z.size(), v.z.ctx)
 
 
 def from_bool(b, ti: TypeInfo = INT_TI) -> Val:
@@ -81,6 +81,16 @@ def convert(v: Val, to: TypeInfo, st=None) -> Val:
         raise Unsupported("struct value used as a whole")
     if to.kind == "void":
         return Val(None, to)
+    if to.kind == "pointer":
+        if v.ti.kind == "pointer" and v.ti.canonical == to.canonical:
+            return Val(v.z, to)
+        if v.z is not None and z3.is_bv_value(v.z) and v.z.as_long() == 0:
+            return Val(bv_const(0, 1, v.z.ctx), to)
+        raise Unsupported("only null pointer conversions are supported")
+    if v.ti.kind == "pointer":
+        if to.kind == "bool":
+            return from_bool(truth(v), to)
+        raise Unsupported("pointer conversion to a non-pointer type")
     if to.kind == "bool":
         return from_bool(truth(v), to)
     if to.kind in ("int", "enum"):
@@ -251,6 +261,16 @@ class SymbolicExecutor:
         if name in st.vars:
             return st.vars[name]
         vi = self.ir.variables[name]
+        if vi.type.kind == "pointer" and vi.scope == "param" and vi.type.pointee_spelling:
+            if sum(t.kind == "pointer" for _, t in self.ir.args) != 1:
+                raise Unsupported("multiple pointer parameters may alias")
+            if any(v.scope in ("global", "static") for v in self.ir.variables.values()):
+                raise Unsupported("struct pointer parameters may alias file-scope objects")
+            ti = TypeInfo(spelling=vi.type.spelling, canonical=vi.type.canonical, kind="pointer",
+                          bits=1, signed=False, pointee_spelling=vi.type.pointee_spelling)
+            v = self._new_symbol(st, f"in__{name}", ti, f"var:{name}")
+            st.inputs[name] = st.vars[name] = v
+            return v
         if vi.type.kind not in ("int", "bool", "float", "enum"):
             raise Unsupported(f"variable '{name}' has unsupported type {vi.type.spelling}")
         if vi.scope in ("local", "static_local"):
@@ -285,6 +305,9 @@ class SymbolicExecutor:
             return self._literal(e.value, e.type)
         if k == "var_ref":
             return self._read_var(e.name, st)
+        if k == "pointer_field":
+            self._check_pointer_field(e, st)
+            return self._read_var(e.name, st)
         if k == "cast":
             return convert(self.ev(e.children[0], st), e.type, st)
         if k == "binary":
@@ -293,8 +316,10 @@ class SymbolicExecutor:
             return self._unary(e, st)
         if k == "incdec":
             tgt = e.children[0]
-            if tgt.kind != "var_ref":
+            if tgt.kind not in ("var_ref", "pointer_field"):
                 raise Unsupported("increment of a non-variable lvalue")
+            if tgt.kind == "pointer_field":
+                self._check_pointer_field(tgt, st)
             old = self._read_var(tgt.name, st)
             one = self._literal(1, old.ti)
             if old.ti.kind in ("int", "enum"):
@@ -344,13 +369,19 @@ class SymbolicExecutor:
         if vi.type.kind not in ("int", "bool", "float", "enum"):
             raise Unsupported(f"assignment to '{name}' of type {vi.type.spelling}")
         st.vars[name] = convert(v, vi.type) if v.ti.canonical != vi.type.canonical else v
-        if vi.scope in ("global", "static") and name not in st.written:
+        if (vi.scope in ("global", "static") or "->" in name) and name not in st.written:
             st.written.append(name)
+
+    def _check_pointer_field(self, e: Expr, st: _State) -> None:
+        pointer = self.ev(e.children[0], st)
+        st.defined.append(truth(pointer))
 
     def _assign_expr(self, e: Expr, st: _State) -> Val:
         lhs, rhs = e.children
-        if lhs.kind != "var_ref":
+        if lhs.kind not in ("var_ref", "pointer_field"):
             raise Unsupported(f"assignment to non-variable lvalue ({lhs.text})")
+        if lhs.kind == "pointer_field":
+            self._check_pointer_field(lhs, st)
         if e.op == "=":
             v = self.ev(rhs, st)
         else:
@@ -408,15 +439,30 @@ class SymbolicExecutor:
         if op in ("&&", "||"):
             if has_side_effects(e.children[1]):
                 raise Unsupported(f"side effect in the right operand of '{op}' (short-circuit)")
-            a, b = self.ev(e.children[0], st), self.ev(e.children[1], st)
+            a = self.ev(e.children[0], st)
+            mark = len(st.defined)
+            b = self.ev(e.children[1], st)
+            guard = truth(a) if op == "&&" else z3.Not(truth(a))
+            st.defined[mark:] = [z3.Implies(guard, c) for c in st.defined[mark:]]
             return from_bool(z3.And(truth(a), truth(b)) if op == "&&" else z3.Or(truth(a), truth(b)), e.type)
         a, b = self.ev(e.children[0], st), self.ev(e.children[1], st)
+        if a.ti.kind == "pointer" or b.ti.kind == "pointer":
+            return from_bool(self._pointer_relation(op, a, b), e.type)
         if op in ("<", "<=", ">", ">=", "==", "!="):
             t = a.ti if a.ti.canonical == b.ti.canonical else common_type(a.ti, b.ti)
             a, b = convert(a, t), convert(b, t)
             return from_bool(self.relation(op, a, b), e.type)
         t = e.type if e.type.is_numeric else common_type(a.ti, b.ti)
         return self._arith(op, convert(a, t), convert(b, t), t, st)
+
+    def _pointer_relation(self, op: str, a: Val, b: Val):
+        if op not in ("==", "!=") or a.ti.kind != "pointer" or b.ti.kind != "pointer":
+            raise Unsupported("only pointer comparisons with null are supported")
+        if a.z is None or b.z is None:
+            raise Unsupported("pointer address comparisons are not supported")
+        if not any(z3.is_bv_value(v.z) and v.z.as_long() == 0 for v in (a, b)):
+            raise Unsupported("only pointer comparisons with null are supported")
+        return a.z == b.z if op == "==" else a.z != b.z
 
     @staticmethod
     def relation(op: str, a: Val, b: Val):
@@ -436,6 +482,8 @@ class SymbolicExecutor:
             raise Unsupported(f"call to '{e.name}', which is defined in the analysed file (stubbing/inlining not supported yet)")
         if args is None:
             args = [self.ev(a, st) for a in e.children]
+        if any(a.ti.kind == "pointer" and a.address is None for a in args):
+            raise Unsupported("struct pointer parameters passed to calls are not supported")
         if any(a.address is not None for a in args):
             st.assumptions.append(f"mock '{e.name}' does not modify objects through pointer arguments")
         n = st.call_no.get(e.name, 0) + 1
@@ -470,9 +518,12 @@ class SymbolicExecutor:
         aid = self.atom_ids.get(id(e))
         if e.kind == "binary" and e.op in ("<", "<=", ">", ">=", "==", "!="):
             a, b = self.ev(e.children[0], st), self.ev(e.children[1], st)
-            t = a.ti if a.ti.canonical == b.ti.canonical else common_type(a.ti, b.ti)
-            a, b = convert(a, t), convert(b, t)
-            tv = self.relation(e.op, a, b)
+            if a.ti.kind == "pointer" or b.ti.kind == "pointer":
+                tv = self._pointer_relation(e.op, a, b)
+            else:
+                t = a.ti if a.ti.canonical == b.ti.canonical else common_type(a.ti, b.ti)
+                a, b = convert(a, t), convert(b, t)
+                tv = self.relation(e.op, a, b)
             if aid:
                 st.atoms.append(AtomRec(aid, aid.split(".")[0], guard, a, b, e.op, tv))
             return tv
@@ -540,6 +591,8 @@ class SymbolicExecutor:
                     self.ev(s.expr, st)
                 elif s.kind == "return":
                     st.ret = self.ev(s.expr, st) if s.expr is not None else None
+                    if st.ret is not None and st.ret.ti.kind == "pointer":
+                        raise Unsupported("returning a pointer is not supported")
                     st.todo = []
                 elif s.kind == "if":
                     forks = []
